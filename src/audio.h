@@ -9,8 +9,10 @@
 #include <stdint.h>
 
 enum AudioCue {
-    AUDIO_NEW   = 0,   // new aircraft entered range (soft cue)
-    AUDIO_ALERT = 1,   // emergency / military contact (urgent cue)
+    AUDIO_NEW      = 0,   // new aircraft entered range (soft cue)
+    AUDIO_ALERT    = 1,   // emergency squawk, or the proximity alert (urgent cue)
+    // 2 is the self-test tone, used inside audio.cpp only.
+    AUDIO_MILITARY = 3,   // new military aircraft (its own selectable sound)
 };
 
 // Alert sound character. All are synthesised on the fly — no samples in flash.
@@ -40,7 +42,9 @@ bool audio_present();
 void audio_set_volume(int pct);     // 0..100 (software amplitude)
 void audio_set_muted(bool muted);
 // Each cue carries its own sound, so a gentle cue for routine traffic can sit alongside
-// something urgent for emergencies. `cue` is an AudioCue (0 = new contact, 1 = alert).
+// something urgent for emergencies, and military contacts can sound different again.
+// `cue` is an AudioCue. AUDIO_ALERT and AUDIO_MILITARY play a pack's urgent sequence,
+// AUDIO_NEW its soft one.
 void audio_set_pack_for(int cue, int pack);
 int  audio_pack_for(int cue);
 void audio_play(AudioCue cue);      // non-blocking: signals the playback task

@@ -794,7 +794,7 @@ static void sweep_timer_cb(lv_timer_t *t) {
         int balls = 0;
         for (const AcDraw &ac : s_acs) {
             if (!ac.inRange) continue;
-            if (balls >= ORB_BLIPS) break;
+            if (balls >= ORB_BLIPS && !ac.emergency) continue;   // emergencies are drawn past the cap
             balls++;
             lv_area_t a = { (lv_coord_t)(ac.pos.x - 44), (lv_coord_t)(ac.pos.y - 44),
                             (lv_coord_t)(ac.pos.x + 44), (lv_coord_t)(ac.pos.y + 44) };
@@ -961,7 +961,7 @@ static void ac_draw_cb(lv_event_t *e) {
         // qualify depending on which region is being repainted, and they would flicker.
         bool eligible;
         if (drg) {
-            if (ac.inRange) { eligible = (balls  < ORB_BLIPS);  if (eligible) balls++; }
+            if (ac.inRange) { eligible = (balls  < ORB_BLIPS) || ac.emergency;  if (eligible) balls++; }
             else            { eligible = (arrows < ORB_ARROWS); if (eligible) arrows++; }
         } else {
             eligible = ac.inRange;                // phosphor shows in-range traffic only
@@ -1659,7 +1659,12 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
                 if (s_trackHex == out[i].hex) { std::swap(out[(size_t)s_maxOnScreen - 1], out[i]); break; }
             }
         }
-        out.resize(s_maxOnScreen);
+        // An emergency squawk in range is kept past the cap, so an emergency alert never
+        // points at an empty scope (capsule-radar PR #75). Moved up behind the kept ones.
+        size_t keep = (size_t)s_maxOnScreen;
+        for (size_t i = keep; i < out.size(); ++i)
+            if (out[i].emergency && out[i].inRange) std::swap(out[keep++], out[i]);
+        out.resize(keep);
     }
 
     if (++s_flowRedrawCtr >= FLOW_REDRAW_EVERY) {
@@ -1704,22 +1709,39 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
     if (s_acLayer) lv_obj_invalidate(s_acLayer);
 }
 
-int hitTest(int x, int y) {
-    if (s_trafficMode == TRAFFIC_MARINE) return -1;   // aircraft aren't on screen to hit
-    int best = -1;
-    long bestD = (long)TAP_RADIUS_PX * TAP_RADIUS_PX;
+// Walk the aircraft the scope actually draws, with the same rules as ac_draw_cb: in range
+// on phosphor; Orb's blip/arrow caps; an in-range emergency past every cap. hitTest and
+// isShown both use it, so a tap target and an alert always match a drawn glyph.
+template <typename F>
+static void for_each_drawn(F &&fn) {
+    if (s_trafficMode == TRAFFIC_MARINE) return;      // aircraft aren't on screen
     const bool drg = orb();
     int balls = 0, arrows = 0;
     for (size_t i = 0; i < s_acs.size(); ++i) {
+        const AcDraw &ac = s_acs[i];
         if (drg) {
-            if (s_acs[i].inRange) { if (balls >= ORB_BLIPS) continue; balls++; }
+            if (ac.inRange) { if (balls >= ORB_BLIPS && !ac.emergency) continue; balls++; }
             else { if (arrows >= ORB_ARROWS) continue; arrows++; }
-        } else if (!s_acs[i].inRange) continue;
+        } else if (!ac.inRange) continue;
+        fn(i, ac);
+    }
+}
+
+bool isShown(const char *hex) {
+    bool found = false;
+    for_each_drawn([&](size_t, const AcDraw &ac) { if (!found && strcmp(ac.hex, hex) == 0) found = true; });
+    return found;
+}
+
+int hitTest(int x, int y) {
+    int best = -1;
+    long bestD = (long)TAP_RADIUS_PX * TAP_RADIUS_PX;
+    for_each_drawn([&](size_t i, const AcDraw &) {
         const long dx = (long)s_acs[i].pos.x - x;
         const long dy = (long)s_acs[i].pos.y - y;
         const long dd = dx * dx + dy * dy;
         if (dd <= bestD) { bestD = dd; best = (int)i; }
-    }
+    });
     return best;
 }
 

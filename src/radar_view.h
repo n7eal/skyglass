@@ -56,6 +56,7 @@ bool selected(AcInfo& out);                 // false if nothing selected/visible
 // Snapshot access for the list / stats views.
 int  count();
 int  countInRange();                        // aircraft within the display range (for the HUD)
+bool isShown(const char *hex);              // is this aircraft drawn on the scope now? (alerts follow it)
 bool info(int idx, AcInfo& out);
 bool infoByHex(const char* hex, AcInfo& out);   // tracked mode: follow one contact across polls
 bool positionByHex(const char* hex, double* lat, double* lon);  // live lat/lon of a contact

@@ -90,12 +90,21 @@ need a third-party account are off until a key is entered on the config page.
     exponential decay; loudness is equalised across packs by dividing each note by the
     true peak of its composite waveform (`wave_peak`) rather than by the sum of its
     harmonic amplitudes, which had made the richer packs up to half as loud.
-    **New contacts and emergencies each pick their own sound**, so a quiet marimba can
-    announce routine traffic while something urgent is reserved for emergencies. The
-    alert mode is a bitmask (bit 0 = new, bit 1 = emergencies), which gives Off / new
-    only / emergencies only / both, and lets the page hide the sound picker for whichever
-    cue is disabled. Old installs are migrated under a new NVS key, since the previous
-    value 2 meant "both" and would read as "emergencies only" as a bitmask.
+    **New contacts, emergencies and military aircraft each pick their own sound**, so a
+    quiet marimba can announce routine traffic while something urgent is reserved for
+    emergencies and military contacts sound different again. The alert mode is a bitmask
+    (bit 0 = new aircraft, bit 1 = emergency squawks, bit 2 = new military aircraft); the
+    page offers Off / Emergencies only / Military aircraft + emergencies / New aircraft
+    only / New aircraft + emergencies ("New aircraft" includes military ones, with the
+    military sound) and hides the sound picker for whichever cue is disabled. Old installs
+    are migrated under a new NVS key, since the previous value 2 meant "both" and would
+    read as "emergencies only" as a bitmask.
+    From capsule-radar PR #75: an emergency squawk pings when an aircraft enters range
+    squawking it or starts squawking while in range (again only after 10 minutes without
+    it); an aircraft back on the scope within 15 minutes doesn't ping again (a fixed
+    256-entry memory in PSRAM); pings follow what the scope draws, and an emergency squawk
+    in range is always drawn, past the max-aircraft and Orb caps; and the gaps between a
+    sound's notes are written as silence so they are actually audible.
 26. **WAV upload** (`wav_upload.*`) — the config page accepts a WAV and converts it on
     the device: an incremental RIFF parser handles chunk boundaries falling anywhere in
     the stream, stereo is downmixed, any 8-48 kHz rate is linearly resampled to the

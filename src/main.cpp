@@ -65,11 +65,13 @@ static int                   g_brightnessDay = BRIGHTNESS_DEFAULT;   // user bri
 static int                   g_volume = 60;                          // alert volume 0..100 (web/NVS)
 static bool                  g_muted  = false;                       // mute alert pings
 static int                   g_packNew   = AUDIO_PACK_CHIME;         // sound for new contacts (web/NVS)
-static int                   g_packAlert = AUDIO_PACK_CHIME;         // sound for emergencies (web/NVS)
+static int                   g_packAlert = AUDIO_PACK_CHIME;         // sound for emergencies + proximity (web/NVS)
+static int                   g_packMil   = AUDIO_PACK_CHIME;         // sound for military aircraft (web/NVS)
 // Alert mode is a bitmask: bit 0 = new contacts, bit 1 = emergencies.
 // 0 = off, 1 = new only, 2 = emergencies only, 3 = both.
-#define ALERT_NEW   0x1
-#define ALERT_EMERG 0x2
+#define ALERT_NEW   0x1             // every new aircraft (military ones with the military sound)
+#define ALERT_EMERG 0x2             // emergency squawks 7500/7600/7700
+#define ALERT_MIL   0x4             // new military aircraft (without every other new aircraft)
 static int                   g_alertMode = ALERT_NEW | ALERT_EMERG;  // (web/NVS)
 static float                 g_proximityKm = 0.0f;                   // proximity alert radius, km (0=off) (web/NVS)
 static uint32_t              g_idleDimMs = IDLE_DIM_MS;              // dim after this idle time (0 = never)
@@ -528,6 +530,7 @@ static void loadSettings() {
     const int defAlert = audio_has_sample() ? AUDIO_PACK_CUSTOM : AUDIO_PACK_CHIME;
     g_packNew          = p.getInt("packnew",   p.getInt("sndpack", AUDIO_PACK_CHIME));
     g_packAlert        = p.getInt("packalert", p.getInt("sndpack", defAlert));
+    g_packMil          = p.getInt("packmil", g_packAlert);   // military used the emergency sound before
     // Alert mode changed meaning (it is a bitmask now), so it lives under a new key and
     // old installs are migrated rather than silently reinterpreted: the previous value 2
     // meant "new + emergencies", which as a bitmask would read as "emergencies only".
@@ -537,7 +540,7 @@ static void loadSettings() {
         const int legacy = p.getInt("alertmode", 2);
         g_alertMode = (legacy == 0) ? 0 : (legacy == 1 ? ALERT_EMERG : (ALERT_NEW | ALERT_EMERG));
     }
-    g_alertMode = constrain(g_alertMode, 0, 3);
+    g_alertMode = constrain(g_alertMode, 0, 7);
     // Radar screen display options, keyed off the table in radar_view.cpp so a new option
     // needs nothing here. Toggles made on the device's own HUD buttons come back through
     // the callback below, so they survive a reboot the same as the web ones.
@@ -600,39 +603,97 @@ static void loadSettings() {
     radar::setLargeText(g_bigText);
 }
 
-// Audio alerts. g_alertMode: 0 = off, 1 = emergencies only, 2 = new aircraft + emergencies.
-// g_proximityKm > 0 also pings (once) when any aircraft crosses into that radius.
+// Which aircraft the alerts have seen, and when: a fixed table of (id, last seen) in PSRAM,
+// so the alert memory never touches the internal heap TLS needs. When it's full the oldest
+// entry is reused. Ids are the 24-bit ICAO address from `hex`, plus a bit for '~' (non-ICAO)
+// addresses and a marker bit so 0 can mean an empty slot. (capsule-radar PR #75)
+static uint32_t acId(const char *hex) {
+    const bool tilde = (*hex == '~');
+    const uint32_t a = (uint32_t)strtoul(tilde ? hex + 1 : hex, nullptr, 16) & 0xFFFFFFu;
+    return a | (tilde ? (1u << 24) : 0u) | (1u << 25);
+}
+
+struct AlertMemory {
+    struct Slot { uint32_t id, at; };
+    Slot *s = nullptr;
+    bool ready() {
+        if (!s) s = (Slot *)heap_caps_calloc_prefer(ALERT_MEMORY_SLOTS, sizeof(Slot), 2,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                                    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        return s != nullptr;
+    }
+    // seen within `windowMs` of `now`?
+    bool recent(uint32_t id, uint32_t now, uint32_t windowMs) const {
+        for (int i = 0; i < ALERT_MEMORY_SLOTS; ++i)
+            if (s[i].id == id) return now - s[i].at <= windowMs;
+        return false;
+    }
+    void touch(uint32_t id, uint32_t now) {
+        int victim = 0;
+        for (int i = 0; i < ALERT_MEMORY_SLOTS; ++i) {
+            if (s[i].id == id) { s[i].at = now; return; }
+            if (s[i].id == 0) { victim = i; break; }                 // first empty slot
+            if (now - s[i].at > now - s[victim].at) victim = i;      // else the oldest
+        }
+        s[victim] = { id, now };
+    }
+};
+
+// Audio alerts. g_alertMode is a bitmask: ALERT_NEW (every new aircraft), ALERT_EMERG
+// (emergency squawks), ALERT_MIL (new military aircraft only).
+//  - Emergency squawk (7500/7600/7700): the emergency sound, when the aircraft enters range
+//    squawking it OR starts squawking while in range; again only after
+//    ALERT_EMERG_REPING_MS without the squawk, so one that flickers doesn't ping every poll.
+//  - Military aircraft (feed dbFlags): the military sound, on first appearing, with
+//    ALERT_MIL or ALERT_NEW.
+//  - Any other new aircraft: the new-aircraft sound, with ALERT_NEW (rate-limited).
+//  - g_proximityKm > 0: the emergency sound once when any aircraft crosses into it.
+// "New" means not on the scope during the last ALERT_FORGET_MS: an aircraft that drops out
+// of the feed for a poll or two (a low helicopter, one along the range edge) would
+// otherwise ping every time it came back.
+// Pings follow what is DRAWN (radar::isShown: in range and among the aircraft the scope
+// shows), so a beep always has a glyph to look at; an emergency squawk in range is always
+// drawn, past every cap. (Adapted from capsule-radar PR #75; there emergencies got a
+// separate sound, here military aircraft do.)
 static void checkAudioEvents() {
     if (!audio_present()) return;
-    static std::set<std::string> seen, seenProx;
+    static AlertMemory seen, seenProx, squawked;
     static bool first = true;
     static uint32_t lastNew = 0;
-    std::set<std::string> now, nowProx;
+    if (!seen.ready() || !seenProx.ready() || !squawked.ready()) return;
+    const uint32_t nowMs = millis();
     for (const Aircraft &ac : g_snap) {
         const double d = geo::haversineKm(g_settings.homeLat, g_settings.homeLon, ac.lat, ac.lon);
         if (d > g_settings.rangeKm) continue;                 // in-range only
-        const std::string hex = ac.hex.c_str();
-        now.insert(hex);
-        const bool isNew     = !first && !seen.count(hex);
-        const bool emergency = acIsEmergency(ac.squawk) || ac.military;  // military: feed dbFlags
+        if (!radar::isShown(ac.hex.c_str())) continue;        // and drawn on the scope
+        const uint32_t id = acId(ac.hex.c_str());
+        const bool isNew  = !first && !seen.recent(id, nowMs, ALERT_FORGET_MS);
+        seen.touch(id, nowMs);
+        const bool squawk = acIsEmergency(ac.squawk);
 
-        // proximity: fire once, when an aircraft first crosses into the radius (any aircraft)
-        if (g_proximityKm > 0.0f && d <= g_proximityKm) {
-            nowProx.insert(hex);
-            if (!first && !seenProx.count(hex)) audio_play(AUDIO_ALERT);
+        // emergency squawk: on entry or mid-flight
+        if (squawk) {
+            if (!first && (g_alertMode & ALERT_EMERG) && !squawked.recent(id, nowMs, ALERT_EMERG_REPING_MS))
+                audio_play(AUDIO_ALERT);
+            squawked.touch(id, nowMs);
         }
 
-        // new-in-range pings (on entry), gated independently by each alert-mode bit
-        if (isNew) {
-            if (emergency) { if (g_alertMode & ALERT_EMERG) audio_play(AUDIO_ALERT); }
-            else if ((g_alertMode & ALERT_NEW) && millis() - lastNew > 3000) {
+        // proximity: once, when an aircraft first crosses into the radius (any drawn aircraft)
+        if (g_proximityKm > 0.0f && d <= g_proximityKm) {
+            if (!first && !seenProx.recent(id, nowMs, ALERT_FORGET_MS)) audio_play(AUDIO_ALERT);
+            seenProx.touch(id, nowMs);
+        }
+
+        // new pings (on first appearing on the scope); squawks were handled above
+        if (isNew && !squawk) {
+            if (ac.military) {
+                if (g_alertMode & (ALERT_MIL | ALERT_NEW)) audio_play(AUDIO_MILITARY);
+            } else if ((g_alertMode & ALERT_NEW) && nowMs - lastNew > 3000) {
                 audio_play(AUDIO_NEW);                                          // new contact (rate-limited)
-                lastNew = millis();
+                lastNew = nowMs;
             }
         }
     }
-    seen.swap(now);
-    seenProx.swap(nowProx);
     first = false;
 }
 
@@ -801,7 +862,7 @@ static void handleRoot() {
         snprintf(sndStatus, sizeof(sndStatus), "No custom sound uploaded yet.");
     const char *spnames[] = {"Chime (two-tone)", "Sonar ping", "Marimba pluck",
                              "Aircraft warning", "Beep (classic)", "Custom sample"};
-    String npopts, epopts;
+    String npopts, epopts, mpopts;
     for (int i = 0; i < AUDIO_PACK_COUNT; ++i) {
         char o[80];
         snprintf(o, sizeof(o), "<option value=%d%s>%s</option>",
@@ -810,6 +871,9 @@ static void handleRoot() {
         snprintf(o, sizeof(o), "<option value=%d%s>%s</option>",
                  i, i == g_packAlert ? " selected" : "", spnames[i]);
         epopts += o;
+        snprintf(o, sizeof(o), "<option value=%d%s>%s</option>",
+                 i, i == g_packMil ? " selected" : "", spnames[i]);
+        mpopts += o;
     }
     const char *tmnames[] = {"Aircraft (ADS-B)", "Marine vessels (AIS)"};
     // ADS-B source selector: auto prefers the local receiver but survives it going away.
@@ -894,13 +958,21 @@ static void handleRoot() {
         snprintf(o, sizeof(o), "<option value=%d%s>%s</option>", mv.ft, mv.ft == g_minAltFt ? " selected" : "", mv.lbl);
         maopts += o;
     }
-    // Order matches the bitmask: 0 off, 1 new, 2 emergencies, 3 both.
-    const char *anames[] = {"Off", "New aircraft only", "Emergencies only",
-                            "New aircraft + emergencies"};
+    // Values are the stored g_alertMode bitmask (ALERT_NEW 1, ALERT_EMERG 2, ALERT_MIL 4),
+    // listed in order of how much they beep. "New aircraft" includes military aircraft,
+    // which ping with the military sound.
+    const struct { int v; const char *name; } amodes[] = {
+        {0, "Off"}, {ALERT_EMERG, "Emergencies only"},
+        {ALERT_MIL | ALERT_EMERG, "Military aircraft + emergencies"},
+        {ALERT_NEW, "New aircraft only"},
+        {ALERT_NEW | ALERT_EMERG, "New aircraft + emergencies"}};
     String aopts;
-    for (int i = 0; i < 4; ++i) {
-        char o[80];
-        snprintf(o, sizeof(o), "<option value=%d%s>%s</option>", i, i == g_alertMode ? " selected" : "", anames[i]);
+    bool aMatched = false;
+    for (const auto &am : amodes) aMatched |= (am.v == g_alertMode);
+    for (const auto &am : amodes) {
+        char o[96];
+        const bool sel = aMatched ? (am.v == g_alertMode) : (am.v == (ALERT_NEW | ALERT_EMERG));
+        snprintf(o, sizeof(o), "<option value=%d%s>%s</option>", am.v, sel ? " selected" : "", am.name);
         aopts += o;
     }
     const int proxUnit[] = {0, 2, 5, 10, 25};   // 0 = off; rest in the user's distance unit
@@ -1058,9 +1130,14 @@ static void handleRoot() {
         "<div id=esnd><label>Emergency sound</label>"
         "<select onchange='sp(1,this.value)'>%s</select>"
         "<button type=button class=sec onclick='ta()'>Test emergency sound</button></div>"
+        "<div id=msnd><label>Military aircraft sound</label>"
+        "<select onchange='sp(2,this.value)'>%s</select>"
+        "<button type=button class=sec onclick='tm()'>Test military sound</button></div>"
         "<label>Proximity alert</label><select onchange='px(this.value)'>%s</select>"
         "<div style='font-size:12px;opacity:.6;margin-top:8px'>Proximity alerts use the "
-        "emergency sound. Picking a sound plays it so you can compare.</div>"
+        "emergency sound. An emergency squawk also sounds if an aircraft already on the "
+        "scope starts squawking, and an aircraft back within 15 minutes does not ping again. "
+        "Picking a sound plays it so you can compare.</div>"
         "<div class=t style='margin-top:18px'>Custom sound</div>"
         "<p style='color:#9affc8;font-size:13px;margin:0 0 6px'>%s</p>"
         "<input type=file id=sf accept='.wav,audio/wav'>"
@@ -1170,6 +1247,7 @@ static void handleRoot() {
         "function m(c){fetch('/vol?mute='+(c?1:0)+'&save=1')}"
         "function t(){fetch('/vol?test=1')}"
         "function ta(){fetch('/vol?test=3')}"
+        "function tm(){fetch('/vol?test=4')}"
         "function su(){var f=document.getElementById('sf').files[0];"
         "var m=document.getElementById('smsg');"
         "if(!f){m.innerText='Choose a .wav file first';return}"
@@ -1215,6 +1293,7 @@ static void handleRoot() {
         "function av(){var m=+document.getElementById('am').value;"
         "document.getElementById('nsnd').style.display=(m&1)?'block':'none';"
         "document.getElementById('esnd').style.display=(m&2)?'block':'none';"
+        "document.getElementById('msnd').style.display=(m&5)?'block':'none';"
         "document.getElementById('asoff').style.display=m?'none':'block';}"
         "function cf(v){fetch('/clockfmt?v='+v+'&save=1')}"
         "function ti(c){fetch('/typeicons?v='+(c?1:0)+'&save=1')}"
@@ -1269,7 +1348,7 @@ static void handleRoot() {
         g_mapBg ? "checked" : "", msopts.c_str(), g_mapOpa, g_mapOpa,
         rlopts.c_str(),
         g_volume, g_muted ? "checked" : "", aopts.c_str(),
-        npopts.c_str(), epopts.c_str(), popts.c_str(),
+        npopts.c_str(), epopts.c_str(), mpopts.c_str(), popts.c_str(),
         sndStatus,
         tmopts.c_str(), g_aisKey.c_str(),
         g_adsbLocal.c_str(), srcopts.c_str(), orderopts.c_str(),
@@ -1377,12 +1456,16 @@ static void handleVol() {
     if (g_web.hasArg("v"))    { g_volume = constrain((int)g_web.arg("v").toInt(), 0, 100); audio_set_volume(g_volume); }
     if (g_web.hasArg("mute")) { g_muted = g_web.arg("mute").toInt() != 0; audio_set_muted(g_muted); }
     if (g_web.hasArg("pack")) {
-        // cue=1 selects the emergency sound, anything else the new-contact sound.
-        const bool forAlert = g_web.hasArg("cue") && g_web.arg("cue").toInt() == 1;
+        // cue=1 selects the emergency sound, cue=2 the military sound, anything else the
+        // new-contact sound.
+        const int cueArg = g_web.hasArg("cue") ? (int)g_web.arg("cue").toInt() : 0;
         const int pack = constrain((int)g_web.arg("pack").toInt(), 0, AUDIO_PACK_COUNT - 1);
-        if (forAlert) { g_packAlert = pack; audio_set_pack_for(AUDIO_ALERT, pack); }
-        else          { g_packNew   = pack; audio_set_pack_for(AUDIO_NEW,   pack); }
-        audio_play(forAlert ? AUDIO_ALERT : AUDIO_NEW);   // audition the cue being edited
+        AudioCue which = AUDIO_NEW;
+        if (cueArg == 1)      { g_packAlert = pack; which = AUDIO_ALERT; }
+        else if (cueArg == 2) { g_packMil   = pack; which = AUDIO_MILITARY; }
+        else                  { g_packNew   = pack; }
+        audio_set_pack_for(which, pack);
+        audio_play(which);                                // audition the cue being edited
     }
     if (g_web.hasArg("save")) {
         Preferences p;
@@ -1391,19 +1474,21 @@ static void handleVol() {
         p.putBool("mute", g_muted);
         p.putInt("packnew", g_packNew);
         p.putInt("packalert", g_packAlert);
+        p.putInt("packmil", g_packMil);
         p.end();
     }
     if (g_web.hasArg("test")) {
         const int t = g_web.arg("test").toInt();
         if (t == 2)      audio_selftest();          // long tone, ignores mute
-        else if (t == 3) audio_play(AUDIO_ALERT);   // emergency / military cue
+        else if (t == 3) audio_play(AUDIO_ALERT);   // emergency / proximity cue
+        else if (t == 4) audio_play(AUDIO_MILITARY);  // military cue
         else             audio_play(AUDIO_NEW);     // new-contact cue
     }
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleAlerts() {   // what triggers the alert sound (live)
-    if (g_web.hasArg("mode")) g_alertMode   = constrain((int)g_web.arg("mode").toInt(), 0, 3);
+    if (g_web.hasArg("mode")) g_alertMode   = constrain((int)g_web.arg("mode").toInt(), 0, 7);
     if (g_web.hasArg("prox")) {
         g_proximityKm = g_web.arg("prox").toFloat();   // km (0 = off)
         g_requeryKm = queryRadiusKm();                 // the query must cover the new alert circle
@@ -1892,6 +1977,11 @@ static void handleSoundDelete() {
             audio_set_pack_for(AUDIO_ALERT, g_packAlert);
             p.putInt("packalert", g_packAlert);
         }
+        if (g_packMil == AUDIO_PACK_CUSTOM) {
+            g_packMil = AUDIO_PACK_WARN;
+            audio_set_pack_for(AUDIO_MILITARY, g_packMil);
+            p.putInt("packmil", g_packMil);
+        }
         p.end();
     }
     g_web.send(200, "text/plain", "removed");
@@ -2135,6 +2225,7 @@ void setup() {
         audio_set_muted(g_muted);
         audio_set_pack_for(AUDIO_NEW,   g_packNew);
         audio_set_pack_for(AUDIO_ALERT, g_packAlert);
+        audio_set_pack_for(AUDIO_MILITARY, g_packMil);
     }
 
     // --- Radar UI ----------------------------------------------------------

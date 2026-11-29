@@ -25,7 +25,10 @@ static const size_t S_BUF_LEN = SR / 2 * 2;   // up to 500 ms, stereo interleave
 static volatile int  s_vol = 60;     // 0..100
 static volatile bool s_muted = false;
 static volatile int  s_cue = -1;
-static volatile int  s_packs[2] = { AUDIO_PACK_CHIME, AUDIO_PACK_CHIME };  // [new, alert]
+static volatile int  s_packs[3] = { AUDIO_PACK_CHIME, AUDIO_PACK_CHIME, AUDIO_PACK_CHIME };  // [new, alert, military]
+// Which sound slot a cue uses, and which of a pack's two sequences it plays (0 soft, 1 urgent).
+static inline int slot_of(int cue) { return cue == AUDIO_ALERT ? 1 : (cue == AUDIO_MILITARY ? 2 : 0); }
+static inline int seq_of(int cue)  { return (cue == AUDIO_ALERT || cue == AUDIO_MILITARY) ? 1 : 0; }
 // Uploaded sound, loaded into PSRAM. Takes precedence over the compiled-in array so a
 // user can replace the sound from the web page without rebuilding the firmware.
 static int16_t      *s_userPcm = nullptr;
@@ -239,6 +242,18 @@ static const struct { Note n[6]; uint8_t count; } PACKS[AUDIO_PACK_COUNT][2] = {
           {1320.0f, 1320.0f, 80, 0.0f, 0.0f, 0.0f, 0} }, 2 } },
 };
 
+// Queue `ms` of silence. A gap between notes must be written as samples: the I2S DMA holds
+// ~64 ms, so i2s_write() returns while a note is still playing, and a delay() shorter than
+// that leaves no audible gap (a two-note alert sounded like one tone). From capsule-radar
+// PR #75, applied here to every pack's note gaps.
+static void write_silence(int16_t *buf, int ms) {
+    size_t n = (size_t)((long)SR * ms / 1000) * 2;             // stereo samples
+    if (n > S_BUF_LEN) n = S_BUF_LEN;
+    memset(buf, 0, n * sizeof(int16_t));
+    size_t bw;
+    i2s_write(I2S_PORT, buf, n * sizeof(int16_t), &bw, portMAX_DELAY);
+}
+
 static void play_cue(int cue) {
     if (!s_ok || !s_buf || (s_muted && cue != 2) || s_vol <= 0) return;
     int16_t *buf = s_buf;
@@ -249,7 +264,7 @@ static void play_cue(int cue) {
     if (cue == 2) {                                // self-test: ~2 s continuous tone, PA held
         size_t ns = gen_beep(buf, S_BUF_LEN, 1000.0f, 480, amp);
         for (int k = 0; k < 4; ++k) i2s_write(I2S_PORT, buf, ns * 2, &bw, portMAX_DELAY);
-    } else if (s_packs[(cue == AUDIO_ALERT) ? 1 : 0] == AUDIO_PACK_CUSTOM && audio_has_sample()) {
+    } else if (s_packs[slot_of(cue)] == AUDIO_PACK_CUSTOM && audio_has_sample()) {
         // An uploaded sound wins over the compiled-in one. Both are mono while the I2S
         // stream is stereo, so frames are duplicated into the scratch buffer in chunks
         // rather than keeping a stereo copy around.
@@ -271,8 +286,8 @@ static void play_cue(int cue) {
             pos += frames;
         }
     } else {
-        const int ci = (cue == AUDIO_ALERT) ? 1 : 0;
-        int pk = s_packs[ci];
+        const int ci = seq_of(cue);
+        int pk = s_packs[slot_of(cue)];
         if (pk < 0 || pk >= AUDIO_PACK_COUNT) pk = AUDIO_PACK_CHIME;
         if (pk == AUDIO_PACK_CUSTOM) pk = AUDIO_PACK_WARN;   // no sample installed
         const auto &seq = PACKS[pk][ci];
@@ -286,7 +301,7 @@ static void play_cue(int cue) {
             else
                 ns = gen_note(buf, S_BUF_LEN, nt.f0, nt.f1, nt.ms, amp, nt.h2, nt.h3, nt.decay);
             i2s_write(I2S_PORT, buf, ns * 2, &bw, portMAX_DELAY);
-            if (nt.gapMs) delay(nt.gapMs);
+            if (nt.gapMs && k + 1 < seq.count) write_silence(buf, nt.gapMs);   // audible gap
         }
     }
     delay(90);                                     // let the DMA clock the tail out before cutting the amp
@@ -338,10 +353,9 @@ bool audio_present() { return s_ok; }
 void audio_set_volume(int pct) { s_vol = constrain(pct, 0, 100); }
 void audio_set_muted(bool m) { s_muted = m; }
 void audio_set_pack_for(int cue, int pack) {
-    const int c = (cue == AUDIO_ALERT) ? 1 : 0;
-    s_packs[c] = (pack >= 0 && pack < AUDIO_PACK_COUNT) ? pack : AUDIO_PACK_CHIME;
+    s_packs[slot_of(cue)] = (pack >= 0 && pack < AUDIO_PACK_COUNT) ? pack : AUDIO_PACK_CHIME;
 }
-int audio_pack_for(int cue) { return s_packs[(cue == AUDIO_ALERT) ? 1 : 0]; }
+int audio_pack_for(int cue) { return s_packs[slot_of(cue)]; }
 bool   audio_has_sample() { return s_userLen > 0 || ALERT_SAMPLE_LEN > 0; }
 size_t audio_sample_len() { return s_userLen > 0 ? s_userLen : (size_t)ALERT_SAMPLE_LEN; }
 
