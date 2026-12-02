@@ -757,11 +757,22 @@ static void rtc_seed_clock() {
     Serial.println("[rtc] system clock seeded from RTC");
 }
 
+// Local time, if the clock has been set. Not getLocalTime(&ti, 0): with a zero timeout it
+// returns false whenever millis() ticks between its first two reads, which happens at
+// random and far more often while WiFi traffic preempts the loop. Quiet hours read that as
+// "clock not set -> not quiet", so the screen flashed to full brightness for ~0.4 s at a
+// time with nothing in the log.
+static bool localNow(struct tm &ti) {
+    const time_t now = time(nullptr);
+    localtime_r(&now, &ti);
+    return ti.tm_year > (2016 - 1900);
+}
+
 // Quiet-hours window test (minutes since local midnight; window may wrap midnight).
 static bool quietWindowNow() {
     if (g_qhMode == 0 || g_qhStart == g_qhEnd) return false;
     struct tm ti;
-    if (!getLocalTime(&ti, 0)) return false;          // clock not set yet -> no quiet hours
+    if (!localNow(ti)) return false;                   // clock not set yet -> no quiet hours
     const int now = ti.tm_hour * 60 + ti.tm_min;
     if (g_qhStart < g_qhEnd) return now >= g_qhStart && now < g_qhEnd;
     return now >= g_qhStart || now < g_qhEnd;          // overnight window (e.g. 22:00-07:00)
@@ -2558,7 +2569,7 @@ void loop() {
 #endif
         char clk[12] = "--:--";
         struct tm ti;
-        const bool haveTime = getLocalTime(&ti, 0);
+        const bool haveTime = localNow(ti);
         if (haveTime) {
             // No AM/PM in the HUD: the strip is narrow and the date sits right below it.
             ui_format_clock(clk, sizeof(clk), ti.tm_hour, ti.tm_min, false);
@@ -2642,6 +2653,7 @@ void loop() {
         const bool quiet = quietWindowNow();
         if (quiet != g_inQuiet) {
             g_inQuiet = quiet;
+            sg_log("[quiet] %s quiet hours\n", quiet ? "entering" : "leaving");
             if (g_qhMode == 3) ui_show_view(quiet ? 5 : 0);
             applyBrightness();
         }
