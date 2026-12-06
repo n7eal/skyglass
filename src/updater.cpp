@@ -10,6 +10,7 @@
 #include <Update.h>
 #include <esp_heap_caps.h>
 #include <mutex>
+void net_task_heartbeat();   // main.cpp: keeps the supervisor from restarting mid-install
 
 static std::mutex s_m;
 static bool  s_autoCheck   = true;
@@ -227,6 +228,7 @@ static void do_install(void) {
                 if (Update.write(buf, r) != (size_t)r) { Update.abort(); break; }
                 written += r;
                 lastData = millis();
+                net_task_heartbeat();             // a 3 MB install is not a stuck feed task
                 static int lastPct = -1;
                 const int pct = (int)((long)written * 100 / total);
                 if (pct != lastPct) {

@@ -48,6 +48,9 @@
 #include <Update.h>                 // browser OTA: self-flash an uploaded .bin
 #include <esp_heap_caps.h>
 #include <esp_rom_sys.h>   // reaches the wire when Serial does not
+#include <esp_system.h>     // esp_reset_reason (boot report)
+#include <esp_attr.h>       // __NOINIT_ATTR (restart reason survives a soft reset)
+#include "sg_log.h"
 #include <esp_task_wdt.h>  // turn a loop-task freeze into a backtrace and a reboot          // largest-free-block metric (heap health)
 #include <esp_wifi.h>               // WiFi driver control (reset must survive the reboot)
 #include <nvs.h>                    // erase the driver's "nvs.net80211" namespace (WiFi reset)
@@ -122,6 +125,36 @@ static float                 g_requeryKm = 0.0f;
 static volatile bool         g_feedOk = true;                        // ADS-B feed healthy? (HUD warning)
 static volatile uint32_t     g_lastFeedOkMs = 0;                     // millis() of the last good poll (HUD staleness)
 static volatile bool         g_feedPaused = false;                   // on the clock long enough: internet fetches paused
+static volatile uint32_t     g_feedTaskBeat = 0;                     // millis() the feed task last looped (supervisor)
+void net_task_heartbeat() { g_feedTaskBeat = millis(); }             // also fed from long jobs (OTA install)
+
+// Why the last restart happened, kept across a software reset in .noinit RAM (cleared by a
+// power cut, which is then reported as such). Printed to /log at boot.
+static __NOINIT_ATTR uint32_t s_restartMagic;
+static __NOINIT_ATTR char     s_restartWhy[64];
+#define RESTART_MAGIC 0x5B0071EDu
+static void restartBecause(const char *why) {
+    snprintf(s_restartWhy, sizeof(s_restartWhy), "%s", why);
+    s_restartMagic = RESTART_MAGIC;
+    sg_log("[sup] restarting: %s\n", why);
+    delay(200);
+    esp_rom_printf("\n*** RESTART: %s ***\n", why);
+    ESP.restart();
+}
+static void logBootReason() {
+    const esp_reset_reason_t r = esp_reset_reason();
+    const char *rs = r == ESP_RST_POWERON ? "power on" : r == ESP_RST_SW ? "software restart" :
+                     r == ESP_RST_PANIC ? "crash (panic)" : r == ESP_RST_INT_WDT ? "interrupt watchdog" :
+                     r == ESP_RST_TASK_WDT ? "task watchdog" : r == ESP_RST_WDT ? "hardware watchdog" :
+                     r == ESP_RST_BROWNOUT ? "brownout (power dip)" : r == ESP_RST_EXT ? "reset pin" :
+                     r == ESP_RST_DEEPSLEEP ? "deep sleep" : "other";
+    s_restartWhy[sizeof(s_restartWhy) - 1] = 0;
+    if (r == ESP_RST_SW && s_restartMagic == RESTART_MAGIC)
+        sg_log("[boot] reset: %s (%s)\n", rs, s_restartWhy);
+    else
+        sg_log("[boot] reset: %s\n", rs);
+    s_restartMagic = 0;
+}
 static volatile uint32_t     g_rebootAtMs = 0;                       // !=0: reboot when millis() reaches it (clean start after WiFi config)
 static String                g_tz = TZ_STR;                          // POSIX timezone (web-configurable, NVS); applied via configTzTime
 static int                   g_qhMode  = 0;                          // quiet hours: 0=off 1=dim 2=screen off 3=clock screen (web/NVS)
@@ -269,6 +302,7 @@ static void adsb_task(void*) {
     uint8_t  healStage = 0;                  // 0 none, 1 reassociate attempted
     uint32_t healActionMs = 0;               // when the last rung ran (see the !conn reset)
     for (;;) {
+        g_feedTaskBeat = millis();                // supervisor: this task is still looping
         const bool conn = (WiFi.status() == WL_CONNECTED);
         if (conn && !wasConnected) {
             // disable WiFi modem power-save: on a mains-powered desk gadget it just adds latency
@@ -331,10 +365,7 @@ static void adsb_task(void*) {
         } else {
             const uint32_t stuckMs = millis() - lastFeedOk;
             if (stuckMs > 180000UL) {
-                ADSB_LOG("[adsb] feed stuck >180s after reassociating -> rebooting\n");
-                delay(100);
-                esp_rom_printf("\n*** RESTART: feed stuck >180s after reassociating ***\n");
-                ESP.restart();
+                restartBecause("feed stuck >180s after reassociating");
             } else if (stuckMs > 45000UL && healStage < 1) {
                 // Cheapest rung: reassociate. Costs a second or two of link and nothing
                 // else, and on the P4 it is observed to return within a few seconds.
@@ -2159,6 +2190,7 @@ void setup() {
         esp_task_wdt_add(NULL);            // setup() runs on the loop task
         esp_rom_printf("[wdt] loop task watchdog armed (30s)\n");
     }
+    logBootReason();
 
     if (!LittleFS.begin(true)) Serial.println("[fs] LittleFS mount failed (uploads unavailable)");
     else audio_load_sample();   // restore a previously uploaded alert sound
@@ -2587,6 +2619,28 @@ void loop() {
 #if !BOARD_HAS_WIFIMANAGER
         wifi_portal_tick();
 #endif
+        // ---- supervisor ----
+        {
+            static bool everUp = false;          // reboots only once it has connected since boot,
+            static uint32_t downSince = 0;       // so wrong/new WiFi details can't cause a reboot loop
+            static bool nudged = false;
+            const uint32_t nowMs = millis();
+            if (wifiUp) { everUp = true; downSince = 0; nudged = false; }
+            else if (everUp) {
+                if (!downSince) { downSince = nowMs; sg_log("[sup] WiFi down\n"); }
+                const uint32_t down = nowMs - downSince;
+                if (down >= SUP_WIFI_RECONNECT_MS && !nudged) {
+                    nudged = true;
+                    sg_log("[sup] WiFi down %u min -> reconnect\n", (unsigned)(down / 60000));
+                    WiFi.reconnect();
+                }
+                // Don't pull the setup AP out from under someone using it.
+                const bool apInUse = (WiFi.getMode() & WIFI_AP) && WiFi.softAPgetStationNum() > 0;
+                if (down >= SUP_WIFI_REBOOT_MS && !apInUse) restartBecause("WiFi down 5 min");
+            }
+            if (g_feedTaskBeat && nowMs - g_feedTaskBeat > SUP_TASK_STALL_MS)
+                restartBecause("feed task stuck 4 min");
+        }
         char net[112];
         if (WiFi.status() == WL_CONNECTED)
             // IP + the active centre point (helps users verify what actually got saved)

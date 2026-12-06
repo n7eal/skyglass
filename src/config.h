@@ -74,6 +74,12 @@ static const float RANGE_STEPS_KM[] = {1.60934f, 4.82803f, 10.0f, 20.0f, 30.0f, 
 // Sitting on the clock screen this long pauses internet aircraft fetches (API allowance);
 // they resume the moment another screen is shown. A local receiver keeps polling.
 #define CLOCK_FEED_PAUSE_MS        180000UL  // 3 min
+// Supervisor (runs on the UI task, which has its own 30 s task watchdog). It covers what
+// the feed task's self-heal cannot: that only acts while WiFi reports connected, and only
+// while the feed task itself is running.
+#define SUP_WIFI_RECONNECT_MS      120000UL  // WiFi down this long -> WiFi.reconnect()
+#define SUP_WIFI_REBOOT_MS         300000UL  // WiFi down this long -> restart (only after it had connected)
+#define SUP_TASK_STALL_MS          240000UL  // feed task not looping this long -> restart
 #define ADSB_TLS_HANDSHAKE_S       6        // NetworkClientSecure default is 120 s
 // Same cap for every other HTTPS fetch that shares the feed task (weather, rain radar,
 // clouds, map tiles, routes, photos). Their connect/read timeouts were short, but the TLS
