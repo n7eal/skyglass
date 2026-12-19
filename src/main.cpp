@@ -1408,22 +1408,36 @@ static void handleRoot() {
 static void handleSave() {
     Preferences p;
     p.begin("capsuleradar", false);
+    // Every put returns the bytes written, 0 on failure (e.g. NVS full). A failed write
+    // used to be ignored, so the page said "Saved" and the old value came back on reboot.
+    bool ok = true;
     // Reject out-of-range coordinates so a typo can't leave the radar unusable.
     if (g_web.hasArg("lat")) {
         const double lat = g_web.arg("lat").toDouble();
-        if (lat >= -90.0 && lat <= 90.0) p.putDouble("homeLat", lat);
+        if (lat >= -90.0 && lat <= 90.0) ok &= p.putDouble("homeLat", lat) > 0;
     }
     if (g_web.hasArg("lon")) {
         const double lon = g_web.arg("lon").toDouble();
-        if (lon >= -180.0 && lon <= 180.0) p.putDouble("homeLon", lon);
+        if (lon >= -180.0 && lon <= 180.0) ok &= p.putDouble("homeLon", lon) > 0;
     }
-    if (g_web.hasArg("range")) p.putFloat("rangeKm", g_web.arg("range").toFloat());
-    if (g_web.hasArg("theme")) p.putInt("theme", g_web.arg("theme").toInt());
+    if (g_web.hasArg("range")) ok &= p.putFloat("rangeKm", g_web.arg("range").toFloat()) > 0;
+    if (g_web.hasArg("theme")) ok &= p.putInt("theme", g_web.arg("theme").toInt()) > 0;
     if (g_web.hasArg("tz")) {
         const int i = g_web.arg("tz").toInt();
-        if (i >= 0 && i < TZOPTS_N) p.putString("tz", TZOPTS[i].tz);
+        if (i >= 0 && i < TZOPTS_N) ok &= p.putString("tz", TZOPTS[i].tz) > 0;
     }
     p.end();
+    if (!ok) {
+        nvs_stats_t st = {};
+        nvs_get_stats(NULL, &st);
+        sg_log("[nvs] save FAILED: settings storage full (%u of %u entries used)\n",
+               (unsigned)st.used_entries, (unsigned)st.total_entries);
+        g_web.send(500, "text/html",
+            "<body style='background:#06100a;color:#ffb23c;font-family:sans-serif;padding:24px'>"
+            "Could not save: the device's settings storage is full. Nothing was changed and "
+            "the radar was not restarted. <a href=/ style='color:#9affc8'>Back</a></body>");
+        return;
+    }
     g_web.send(200, "text/html",
         "<meta http-equiv=refresh content='4;url=/'><body style='background:#06100a;color:#1dff86;"
         "font-family:sans-serif;padding:24px'>Saved. Restarting&hellip;</body>");
@@ -2200,7 +2214,13 @@ void setup() {
 
     loadSettings();
     updater_begin();       // restore the auto-check / auto-install preferences
-    route_cache_begin();   // clear stale route cache if the label format changed
+    route_cache_begin();   // frees the NVS space the old persistent route cache used
+    {   // How full the 20 KB settings storage is (it once filled up and blocked saving)
+        nvs_stats_t st = {};
+        if (nvs_get_stats(NULL, &st) == ESP_OK)
+            sg_log("[nvs] settings storage: %u of %u entries used, %u free\n",
+                   (unsigned)st.used_entries, (unsigned)st.total_entries, (unsigned)st.free_entries);
+    }
 
     // --- Display + LVGL (M0) ----------------------------------------------
     // CO5300 AMOLED over QSPI + LVGL draw buffers in PSRAM, then a hello screen.

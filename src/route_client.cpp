@@ -12,9 +12,14 @@
 #include <time.h>   // route-cache TTL
 #include <map>
 #include <string>
+#include <deque>
 
-#define ROUTE_CACHE_MAX 200   // wrap the cache before it can crowd NVS
-#define ROUTE_FMT_VER 4       // Bump version to migrate old callsign-keyed NVS layout
+// Routes are cached in RAM only. They used to be persisted in NVS (200 slots of ~128 B),
+// but the NVS partition is only 20 KB and shared with every setting and the WiFi driver:
+// the cache filled it, after which writes failed silently -- the web page's "Save &
+// restart" said Saved but the new centre point never reached flash. A route is cheap to
+// fetch again after a reboot.
+#define ROUTE_CACHE_MAX 200
 
 struct PsramJsonAllocator : ArduinoJson::Allocator {
     void* allocate(size_t n) override { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
@@ -25,7 +30,7 @@ static PsramJsonAllocator s_jsonPsram;
 
 // Circular buffer cache (in-RAM map + slot-based NVS)
 static std::map<std::string, String> s_ramCache;
-static int s_nextSlot = 0;
+static std::deque<std::string> s_order;            // insertion order, for eviction
 
 // strip spaces -> a valid clean key (callsigns are <= 8 chars)
 static void route_key(const char *callsign, char *out, size_t on) {
@@ -35,31 +40,14 @@ static void route_key(const char *callsign, char *out, size_t on) {
     out[j] = 0;
 }
 
+// Frees the NVS space the old persistent cache took. Runs at every boot (cheap when the
+// namespace is already empty).
 void route_cache_begin() {
     Preferences p;
     if (!p.begin("routes", false)) return;
-    if (p.getUChar("__v", 0) != ROUTE_FMT_VER) {
-        p.clear();
-        p.putUChar("__v", ROUTE_FMT_VER);
-        p.putInt("__next", 0);
-    }
-    s_nextSlot = p.getInt("__next", 0);
-    if (s_nextSlot < 0 || s_nextSlot >= ROUTE_CACHE_MAX) {
-        s_nextSlot = 0;
-    }
-    // Load all slots from NVS into RAM cache
-    for (int i = 0; i < ROUTE_CACHE_MAX; ++i) {
-        char key[8];
-        snprintf(key, sizeof(key), "r%d", i);
-        String val = p.getString(key, "");
-        if (val.length() > 0) {
-            int sep = val.indexOf('|');
-            if (sep > 0) {
-                String callsign = val.substring(0, sep);
-                s_ramCache[std::string(callsign.c_str())] = val;
-            }
-        }
-    }
+    const bool had = p.isKey("__v") || p.isKey("r0");
+    p.clear();                                      // any layout, any leftovers
+    if (had) Serial.println("[route] cleared the old route cache from NVS");
     p.end();
 }
 
@@ -123,10 +111,7 @@ void route_cache_put(const char *callsign, const char *from, const char *to,
     char cleanKey[12];
     route_key(callsign, cleanKey, sizeof(cleanKey));
     if (!cleanKey[0]) return;
-    
-    Preferences p;
-    if (!p.begin("routes", false)) return;
-    
+
     String v = String(cleanKey) + "|" + String((uint32_t)time(nullptr)) + "|" + String(from ? from : "") + "|" + String(to ? to : "");
     if (coords && coords->valid) {
         char c[64];
@@ -134,33 +119,16 @@ void route_cache_put(const char *callsign, const char *from, const char *to,
                  coords->fromLat, coords->fromLon, coords->toLat, coords->toLon);
         v += c;
     }
-    
-    // Find slot to overwrite
-    int targetSlot = s_nextSlot;
-    bool alreadyExists = false;
-    
-    for (int i = 0; i < ROUTE_CACHE_MAX; ++i) {
-        char k[8];
-        snprintf(k, sizeof(k), "r%d", i);
-        String val = p.getString(k, "");
-        int sep = val.indexOf('|');
-        if (sep > 0 && val.substring(0, sep) == cleanKey) {
-            targetSlot = i;
-            alreadyExists = true;
-            break;
+
+    const std::string k(cleanKey);
+    if (s_ramCache.find(k) == s_ramCache.end()) {
+        s_order.push_back(k);
+        while (s_order.size() > ROUTE_CACHE_MAX) {     // bounded: drop the oldest
+            s_ramCache.erase(s_order.front());
+            s_order.pop_front();
         }
     }
-    
-    char key[8];
-    snprintf(key, sizeof(key), "r%d", targetSlot);
-    if (p.putString(key, v) > 0) {
-        s_ramCache[std::string(cleanKey)] = v;
-        if (!alreadyExists) {
-            s_nextSlot = (s_nextSlot + 1) % ROUTE_CACHE_MAX;
-            p.putInt("__next", s_nextSlot);
-        }
-    }
-    p.end();
+    s_ramCache[k] = v;
 }
 
 // Most recognizable short airport label: a cleaned-up name ("Teesside", "Palma de
