@@ -18,6 +18,7 @@
 #include "display.h"
 #include "display_p4.h"
 #include "touch_gt911.h"
+#include "touch_wake.h"
 #include "ui.h"
 #include <esp_heap_caps.h>
 
@@ -31,6 +32,12 @@ static lv_disp_draw_buf_t s_dbuf;
 static lv_disp_drv_t      s_ddrv;
 static lv_indev_drv_t     s_idrv;
 static lv_color_t        *s_buf = nullptr;
+
+static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data) {
+    touch_gt911_lvgl_read(drv, data);
+    if (touch_wake::swallow(data->state == LV_INDEV_STATE_PRESSED))
+        data->state = LV_INDEV_STATE_RELEASED;      // dimmed / dark: this touch only wakes it
+}
 
 bool begin() {
     if (!display_p4_begin()) {
@@ -64,7 +71,7 @@ bool begin() {
     if (touch_gt911_begin()) {
         lv_indev_drv_init(&s_idrv);
         s_idrv.type    = LV_INDEV_TYPE_POINTER;
-        s_idrv.read_cb = touch_gt911_lvgl_read;
+        s_idrv.read_cb = touch_read;
         lv_indev_drv_register(&s_idrv);
     }
 
@@ -98,6 +105,8 @@ uint16_t rotation() { return 0; }
 const uint16_t *captureFrame() { return display_p4_framebuffer(); }
 
 uint32_t inactiveMs() { return lv_disp_get_inactive_time(nullptr); }
+
+void setTouchWakeOnly(bool on) { touch_wake::enabled() = on; }
 
 } // namespace display
 

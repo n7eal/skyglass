@@ -8,6 +8,7 @@
 #include "radar_view.h"
 #include "ui.h"
 #include "touch_cst9217.h"
+#include "touch_wake.h"
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
@@ -212,6 +213,10 @@ static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     (void)drv;
     uint16_t xs[2] = {0, 0}, ys[2] = {0, 0};
     const int n = touch_read_points(xs, ys);
+    if (touch_wake::swallow(n > 0)) {                // dimmed / dark: this touch only wakes it
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
     ui_pinch_touch(n, xs[0], ys[0], xs[1], ys[1]);   // pinch state machine (portable, in ui.cpp)
     if (n >= 2) {
         data->state = LV_INDEV_STATE_RELEASED;
@@ -351,6 +356,8 @@ void setRotation(uint16_t degrees) {
 uint16_t rotation() { return s_rot; }
 
 uint32_t inactiveMs() { return lv_disp_get_inactive_time(NULL); }
+
+void setTouchWakeOnly(bool on) { touch_wake::enabled() = on; }
 
 // Force one full redraw with the framebuffer mirror on, then hand it back. Returns the
 // logical (unrotated) image, which is what you want for a screenshot regardless of how

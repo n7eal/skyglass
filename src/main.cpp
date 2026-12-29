@@ -826,6 +826,8 @@ static void applyBrightness() {
     }
     if (g_asleep) b = 0;                                         // face-down -> screen off
     display::setBrightness(b);
+    // Dimmed or dark: a touch only wakes the screen (capsule-radar PR #95).
+    display::setTouchWakeOnly(b < g_brightnessDay);
 }
 
 // ----------------------------- configuration web --------------------------------
