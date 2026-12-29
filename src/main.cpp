@@ -491,10 +491,13 @@ static void adsb_task(void*) {
                 if (cr == CLOUD_FETCH_FAILED) {
                     nextCloudImageAt = millis() + 60000UL;
                     sg_log("[clouds] fetch failed; retrying in 60s\n");
+                } else if (cr == CLOUD_FETCH_NOT_READY) {
+                    nextCloudImageAt = millis() + CLOUD_GIBS_NOT_READY_RETRY_MS;
                 } else {
-                    // The frame already on screen is an answer, not a fault: wait the full
-                    // refresh rather than asking again every minute.
-                    if (cr == CLOUD_FETCH_OK) g_cloudImageDirty = true;
+                    // The frame already on screen, a blank frame or no source is an answer,
+                    // not a fault: wait the full refresh rather than asking again every minute.
+                    // No source changes what the cloud view says, so it redraws too.
+                    if (cr == CLOUD_FETCH_OK || cr == CLOUD_FETCH_NO_SOURCE) g_cloudImageDirty = true;
                     nextCloudImageAt = millis() + CLOUD_IMAGE_REFRESH_MS;
                 }
             }
