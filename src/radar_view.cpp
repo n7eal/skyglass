@@ -377,6 +377,41 @@ static inline lv_point_t rot_pt(float px, float py, float deg, lv_coord_t ox, lv
     return p;
 }
 
+// ======================= sliding with the screen =============================
+// Ported from capsule-radar PR #103. The sweep and aircraft layers draw from panel
+// coordinates for the radar at rest. While the radar screen slides (a swipe, or the slide
+// after a list tap) their layers move with it, but drawing at the resting coordinates kept
+// the planes and the sweep still while the scope image slid under them. SlideShift moves the
+// draw context's origin by the layer's offset for one callback, so everything drawn at rest
+// coordinates (glyphs, labels, trails, vectors, ships, the sweep) lands on the moving layer;
+// the clip area it shows the callback is in rest coordinates too. No-op at rest (offset 0).
+// (The radar tile has no masks, which would be in screen coordinates.)
+struct SlideShift {
+    lv_draw_ctx_t *d;
+    lv_area_t *origBuf; const lv_area_t *origClip;
+    lv_area_t buf, clip;
+    bool on;
+    SlideShift(lv_draw_ctx_t *dc, const lv_obj_t *layer) : d(dc), origBuf(dc->buf_area),
+                                                            origClip(dc->clip_area), on(false) {
+        const lv_coord_t dx = layer->coords.x1, dy = layer->coords.y1;
+        if (!dx && !dy) return;
+        buf = *origBuf;  buf.x1 -= dx;  buf.x2 -= dx;  buf.y1 -= dy;  buf.y2 -= dy;
+        clip = *origClip; clip.x1 -= dx; clip.x2 -= dx; clip.y1 -= dy; clip.y2 -= dy;
+        d->buf_area = &buf;
+        d->clip_area = &clip;
+        on = true;
+    }
+    ~SlideShift() { if (on) { d->buf_area = origBuf; d->clip_area = origClip; } }
+};
+
+// Redraw part of a sliding layer: `a` is in rest coordinates, shifted by the layer's offset.
+static void layer_invalidate(lv_obj_t *layer, lv_area_t a) {
+    if (!layer) return;
+    const lv_coord_t dx = layer->coords.x1, dy = layer->coords.y1;
+    a.x1 += dx; a.x2 += dx; a.y1 += dy; a.y2 += dy;
+    lv_obj_invalidate_area(layer, &a);
+}
+
 // ======================= scope background cache ==============================
 // Ported from capsule-radar PR #72 (with the PR #100 gradient fix). Everything under the
 // aircraft that does not move between polls -- the background (black; Orb's gradient), the
@@ -604,7 +639,7 @@ static void cache_render_rects(lv_area_t *r, int n) {
     }
     for (int i = 0; i < n; ++i) {
         cache_render_rect(&r[i]);
-        lv_obj_invalidate_area(s_bgImg, &r[i]);
+        layer_invalidate(s_bgImg, r[i]);
     }
 }
 
@@ -629,6 +664,7 @@ static void sweep_draw_cb(lv_event_t *e) {
     if (orb()) return;
     const uint32_t t0 = micros();
     lv_draw_ctx_t *dctx = lv_event_get_draw_ctx(e);
+    SlideShift slide(dctx, lv_event_get_target(e));
     const lv_point_t center = { s_cx, s_cy };
     const float R = (float)RADAR_R_OUTER_PX;
 
@@ -771,7 +807,7 @@ static void interp_step(void) {
         lv_area_t inv = glyph_bbox(ac, ac.pos);
         area_union(inv, glyph_bbox(ac, np));
         ac.pos = np;
-        lv_obj_invalidate_area(s_acLayer, &inv);
+        layer_invalidate(s_acLayer, inv);
     }
 #endif
     layout_labels();
@@ -899,7 +935,7 @@ static void layout_labels(void) {
             ac.lblDy = bestDy;
             ac.lblSet = true;
             area_union(inv, glyph_bbox(ac, ac.pos));
-            lv_obj_invalidate_area(s_acLayer, &inv);
+            layer_invalidate(s_acLayer, inv);
             ++moves;
         }
         if (nPlaced < (int)(sizeof(placed) / sizeof(placed[0]))) {
@@ -928,7 +964,7 @@ static void sweep_timer_cb(lv_timer_t *t) {
             balls++;
             lv_area_t a = { (lv_coord_t)(ac.pos.x - 44), (lv_coord_t)(ac.pos.y - 44),
                             (lv_coord_t)(ac.pos.x + 44), (lv_coord_t)(ac.pos.y + 44) };
-            lv_obj_invalidate_area(s_acLayer, &a);
+            layer_invalidate(s_acLayer, a);
         }
         return;
     }
@@ -987,7 +1023,7 @@ static void sweep_timer_cb(lv_timer_t *t) {
     area.y1 = LV_MIN(a.y1, b.y1);
     area.x2 = LV_MAX(a.x2, b.x2);
     area.y2 = LV_MAX(a.y2, b.y2);
-    lv_obj_invalidate_area(s_sweep, &area);
+    layer_invalidate(s_sweep, area);
 }
 
 // =============================== aircraft ====================================
@@ -1072,6 +1108,7 @@ static void ac_draw_cb(lv_event_t *e) {
     // their labels stayed the same physical size and read as tiny against a wider scope.
     const float gk = (float)SCREEN_W / (float)UI_DESIGN_W;
     lv_draw_ctx_t *d = lv_event_get_draw_ctx(e);
+    SlideShift slide(d, lv_event_get_target(e));
     const bool drg = orb();
     int balls = 0, arrows = 0;
 
