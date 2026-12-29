@@ -484,16 +484,18 @@ static void adsb_task(void*) {
                 }
             }
             if ((int32_t)(nowMs - nextCloudImageAt) >= 0) {
-                sg_log("[clouds] fetching EUMETSAT frame...\n");
+                sg_log("[clouds] fetching satellite frame...\n");
                 const uint32_t tStep = millis();
-                const bool cOk = cloud_image_fetch(g_settings.homeLat, g_settings.homeLon);
+                const CloudFetchResult cr = cloud_image_fetch(g_settings.homeLat, g_settings.homeLon);
                 feedStepSlow("clouds", tStep);
-                if (cOk) {
-                    g_cloudImageDirty = true;
-                    nextCloudImageAt = millis() + CLOUD_IMAGE_REFRESH_MS;
-                } else {
+                if (cr == CLOUD_FETCH_FAILED) {
                     nextCloudImageAt = millis() + 60000UL;
                     sg_log("[clouds] fetch failed; retrying in 60s\n");
+                } else {
+                    // The frame already on screen is an answer, not a fault: wait the full
+                    // refresh rather than asking again every minute.
+                    if (cr == CLOUD_FETCH_OK) g_cloudImageDirty = true;
+                    nextCloudImageAt = millis() + CLOUD_IMAGE_REFRESH_MS;
                 }
             }
             // AIS runs in its own task (ais_task) -- see there for why.
