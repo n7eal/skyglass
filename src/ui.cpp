@@ -24,6 +24,7 @@
 #else
 #include "native_compat.h"   // WiFi / millis stand-ins for the simulator
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -978,10 +979,19 @@ static void build_weather(void) {
             if (o) lv_obj_move_foreground(o);
         lv_obj_add_flag(s_wxStatus, LV_OBJ_FLAG_HIDDEN);
         lv_obj_invalidate(s_wxCanvas);
-        char iata[6]; float d = 0, b = 0;
-        if (airports_nearest_iata(rlat, rlon, 200.0f, iata, &d, &b))
+        // The nearest-airport search walks every airport in double precision (about 350 ms on
+        // the S3), and the image centre is home, so it rarely moves: search again only when it does.
+        static double s_aptLat = NAN, s_aptLon = NAN;
+        static bool s_aptFound = false;
+        static char s_aptIata[6];
+        static float s_aptKm = 0, s_aptBrg = 0;
+        if (rlat != s_aptLat || rlon != s_aptLon) {
+            s_aptLat = rlat; s_aptLon = rlon;
+            s_aptFound = airports_nearest_iata(rlat, rlon, 200.0f, s_aptIata, &s_aptKm, &s_aptBrg);
+        }
+        if (s_aptFound)
             snprintf(apt, sizeof(apt), "%s %.0f %s %s   %.0f %s RANGE",
-                     iata, dist_val(d), dist_unit(), cardinal(b), rangeVal, rangeUnit);
+                     s_aptIata, dist_val(s_aptKm), dist_unit(), cardinal(s_aptBrg), rangeVal, rangeUnit);
         else
             snprintf(apt, sizeof(apt), "RADAR CENTRE   %.0f %s RANGE", rangeVal, rangeUnit);
         lv_label_set_text(s_wxAirport, apt);
