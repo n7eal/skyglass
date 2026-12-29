@@ -102,6 +102,13 @@ static const float RANGE_STEPS_KM[] = {1.60934f, 4.82803f, 10.0f, 20.0f, 30.0f, 
 // (the widest any source needs is about 5.9 deg, at 70 deg latitude).
 #define CLOUD_BOX_HALF_LAT_DEG      2.0
 #define CLOUD_BOX_MAX_HALF_LON_DEG  6.0
+// Meteosat frames get the firmware's own coastline drawn in (EUMETSAT draws only the first
+// layer of a request, so it never sends one). One pixel wide, RGB565 as the JPEG decoder
+// stores it: light grey, or dark grey where the picture under it is brighter than
+// CLOUD_COAST_DARK_OVER (0-255), such as daytime cloud, where light grey would not show.
+#define CLOUD_COAST_RGB565       0xDEDB
+#define CLOUD_COAST_DARK_RGB565  0x39E7
+#define CLOUD_COAST_DARK_OVER    140
 
 #define LV_COLOR_DEPTH_BITS 16
 #define BRIGHTNESS_DEFAULT  200            // 0..255, panel brightness via cmd 0x51
