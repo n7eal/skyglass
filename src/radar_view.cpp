@@ -14,6 +14,7 @@
 #include "vessel.h"
 #include "aircraft_types.h"
 #include <lvgl.h>
+#include "src/draw/sw/lv_draw_sw.h"    // lv_draw_sw_ctx_t: the scope cache renderer's draw context
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -116,7 +117,6 @@
 #define TRAIL_MAX         7
 #define TAP_RADIUS_PX     40    // generous finger-tap catch radius (picks the nearest glyph within it)
 #define FLOW_MAX          700
-#define FLOW_REDRAW_EVERY 80
 #define FLOW_OPA          55
 #define ORB_BLIPS      7
 #define ORB_ARROWS     8
@@ -128,12 +128,12 @@ static void      (*s_themeCb)(int) = nullptr;
 // scope "chrome" palette (rings/sweep/crosshair/labels) — retinted per theme
 static lv_color_t s_cRing = COL_GREEN, s_cLead = COL_LEAD, s_cInk = COL_INK, s_cSoft = COL_SOFT;
 static lv_obj_t  *s_parent   = nullptr;
-static lv_obj_t  *s_mapCanvas = nullptr;   // basemap image, below every other layer
-static lv_obj_t  *s_gridLayer = nullptr;
+static lv_obj_t  *s_bgImg    = nullptr;      // scope background cache (bottom of the tile)
+static lv_color_t *s_cacheBuf = nullptr;     // its RGB565 pixels, SCREEN_W x SCREEN_H
+static lv_img_dsc_t s_cacheDsc;              // wraps s_cacheBuf for lv_img
+static const uint16_t *s_mapPx = nullptr;    // basemap drawn into the cache (null: none)
 static lv_obj_t  *s_sweep     = nullptr;
 static lv_obj_t  *s_acLayer   = nullptr;
-static lv_obj_t  *s_flowCanvas = nullptr;
-static lv_color_t *s_flowBuf  = nullptr;
 static lv_obj_t  *s_rose[4]   = {nullptr, nullptr, nullptr, nullptr};
 static lv_obj_t  *s_centerDot = nullptr;
 static lv_obj_t  *s_pulse     = nullptr;
@@ -201,7 +201,6 @@ static std::string s_selHex;
 
 struct FlowSeg { lv_point_t a, b; uint16_t gen; };   // gen = the poll it was laid down on
 static std::deque<FlowSeg> s_flow;
-static int s_flowRedrawCtr = 0;
 static uint16_t s_flowGen = 0;        // ++ each update(); flow segments fade out after s_flowGenMax polls
 
 struct AcDraw {
@@ -378,27 +377,69 @@ static inline lv_point_t rot_pt(float px, float py, float deg, lv_coord_t ox, lv
     return p;
 }
 
-// =============================== flow map ====================================
-static void flow_draw_seg(const FlowSeg &s) {
-    if (!s_flowCanvas) return;
-    lv_draw_line_dsc_t d;
-    lv_draw_line_dsc_init(&d);
-    d.color = orb() ? ORB_FLOW : s_cRing;
-    d.width = 2;
-    d.opa = FLOW_OPA;
-    lv_point_t pts[2] = { s.a, s.b };
-    lv_canvas_draw_line(s_flowCanvas, pts, 2, &d);
+// ======================= scope background cache ==============================
+// Ported from capsule-radar PR #72 (with the PR #100 gradient fix). Everything under the
+// aircraft that does not move between polls -- the background (black; Orb's gradient), the
+// basemap, the persistent flow tracks and the chrome the grid layer used to draw (coastline,
+// runways, airports, rings, ring labels, crosshair; Orb: grid, coastline, airports, centre
+// triangle) -- lives in ONE full-screen RGB565 buffer shown by s_bgImg at the bottom of the
+// tile. TRUE_COLOR at img_opa COVER passes LVGL's cover check, so every repaint of a scope
+// area (the sweep wedge, each glide step) starts at the image: the layers under it are
+// skipped and the cache pixels are a straight copy, instead of re-blending a full-screen
+// basemap, an ARGB flow canvas and every coastline segment per frame. cache_render_rect()
+// renders any rectangle with LVGL's own software renderer aimed at the buffer (the trick
+// behind lv_canvas_draw_*), so re-rendering a rect (added or pruned flow) is exact.
+static void cache_bg_fill(lv_draw_ctx_t *d, const lv_area_t *clip) {
+    lv_draw_rect_dsc_t bg;
+    lv_draw_rect_dsc_init(&bg);
+    bg.bg_color = lv_color_black();
+    bg.bg_opa = LV_OPA_COVER;
+    if (orb()) {                             // the radar tile's own gradient
+        bg.bg_grad.dir = LV_GRAD_DIR_VER;
+        bg.bg_grad.stops[0].color = ORB_BG_TOP;
+        bg.bg_grad.stops[1].color = ORB_BG_BOT;
+    }
+    // The gradient spans the whole screen; the draw context clips it to `clip`. Drawn over
+    // `clip` itself, a small re-rendered box would get the whole top-to-bottom gradient
+    // squeezed into it and show as a darker square (capsule-radar PR #100).
+    static const lv_area_t full = { 0, 0, SCREEN_W - 1, SCREEN_H - 1 };
+    lv_draw_rect(d, &bg, &full);
+
+    // Basemap over it at the configured opacity, as the map canvas used to be. MAP_BG_SIZE
+    // is SCREEN_W, so the image is the screen: a straight per-pixel blend, no scaling.
+    if (s_mapPx && s_mapOpacity > 0) {
+        const lv_opa_t opa = (lv_opa_t)((s_mapOpacity * 255) / 100);
+        for (lv_coord_t y = clip->y1; y <= clip->y2; ++y) {
+            lv_color_t *row = s_cacheBuf + (size_t)y * SCREEN_W;
+            const uint16_t *src = s_mapPx + (size_t)y * MAP_BG_SIZE;
+            for (lv_coord_t x = clip->x1; x <= clip->x2; ++x) {
+                lv_color_t m; m.full = src[x];
+                row[x] = opa >= LV_OPA_MAX ? m : lv_color_mix(m, row[x], opa);
+            }
+        }
+    }
 }
 
-static void flow_redraw_all(void) {
-    if (!s_flowCanvas) return;
-    lv_canvas_fill_bg(s_flowCanvas, lv_color_black(), LV_OPA_TRANSP);
-    for (const FlowSeg &s : s_flow) flow_draw_seg(s);
+// Flow segments whose 2 px anti-aliased line can touch the clip rect.
+static void cache_flow_draw(lv_draw_ctx_t *d, const lv_area_t *clip) {
+    if (s_flow.empty()) return;
+    lv_draw_line_dsc_t fl;
+    lv_draw_line_dsc_init(&fl);
+    fl.color = orb() ? ORB_FLOW : s_cRing;
+    fl.width = 2;
+    fl.opa = FLOW_OPA;
+    for (const FlowSeg &sg : s_flow) {
+        if (LV_MAX(sg.a.x, sg.b.x) + 2 < clip->x1 || LV_MIN(sg.a.x, sg.b.x) - 2 > clip->x2 ||
+            LV_MAX(sg.a.y, sg.b.y) + 2 < clip->y1 || LV_MIN(sg.a.y, sg.b.y) - 2 > clip->y2) continue;
+        lv_point_t pts[2] = { sg.a, sg.b };
+        lv_draw_line(d, &fl, &pts[0], &pts[1]);
+    }
 }
 
 // =============================== grid ========================================
-static void grid_draw_cb(lv_event_t *e) {
-    lv_draw_ctx_t *d = lv_event_get_draw_ctx(e);
+// The chrome the former grid layer drew, in the same z-order: coastline, runways, airports,
+// rings (with their labels) and crosshair.
+static void cache_chrome_draw(lv_draw_ctx_t *d, const lv_area_t *clip) {
     const lv_point_t c = { s_cx, s_cy };
 
     if (orb()) {
@@ -427,7 +468,7 @@ static void grid_draw_cb(lv_event_t *e) {
         td.border_color = lv_color_hex(0x8A4A00);
         td.border_width = 1;
         td.border_opa = 160;
-        coastline_draw(d, COAST_COLOR, 170, 2);    // landmass outline under the triangle
+        coastline_draw(d, COAST_COLOR, 170, 2, clip);   // landmass outline under the triangle
         if (s_airportsEnabled) {
             runways_draw(d, RUNWAY_COLOR, 150);
             airports_draw(d, AIRPORT_COLOR, 175, AIRPORT_LABEL_COLOR, AIRPORT_LABEL_OPA);
@@ -438,7 +479,7 @@ static void grid_draw_cb(lv_event_t *e) {
 
     // coastline first, so the rings/crosshair sit cleanly on top of it.
     // Steel blue + 2 px so it reads as a map outline, distinct from the green altitude trails.
-    coastline_draw(d, COAST_COLOR, 165, 2);
+    coastline_draw(d, COAST_COLOR, 165, 2, clip);
     if (s_airportsEnabled) {
             runways_draw(d, RUNWAY_COLOR, 150);
             airports_draw(d, AIRPORT_COLOR, 175, AIRPORT_LABEL_COLOR, AIRPORT_LABEL_OPA);
@@ -482,6 +523,95 @@ static void grid_draw_cb(lv_event_t *e) {
     lv_point_t v1 = { s_cx, (lv_coord_t)(s_cy - 211) }, v2 = { s_cx, (lv_coord_t)(s_cy + 211) };
     lv_draw_line(d, &ll, &h1, &h2);
     lv_draw_line(d, &ll, &v1, &v2);
+}
+
+// Render one rect of the cache (screen coordinates, clipped to the screen).
+static void cache_render_rect(const lv_area_t *rect) {
+    if (!s_cacheBuf) return;
+    lv_area_t clip;                                   // stays alive for the whole render
+    clip.x1 = LV_MAX(rect->x1, 0);
+    clip.y1 = LV_MAX(rect->y1, 0);
+    clip.x2 = LV_MIN(rect->x2, SCREEN_W - 1);
+    clip.y2 = LV_MIN(rect->y2, SCREEN_H - 1);
+    if (clip.x2 < clip.x1 || clip.y2 < clip.y1) return;
+
+    // A stand-in display aimed at the cache buffer, the way lv_canvas_draw_* does it
+    // (init_fake_disp): with no set_px_cb the software renderer takes the fast path and
+    // blends straight into s_cacheBuf. Static storage: this runs on the LVGL thread only.
+    static lv_disp_t fake;
+    static lv_disp_drv_t drv;
+    static lv_area_t buf_area = { 0, 0, SCREEN_W - 1, SCREEN_H - 1 };
+    static lv_draw_sw_ctx_t sw_ctx;
+    lv_memset_00(&fake, sizeof(fake));
+    fake.driver = &drv;
+    lv_disp_drv_init(&drv);                           // antialiasing on, like the real driver
+    drv.hor_res = SCREEN_W;
+    drv.ver_res = SCREEN_H;
+    drv.draw_ctx = (lv_draw_ctx_t *)&sw_ctx;
+    lv_draw_sw_init_ctx(&drv, &sw_ctx.base_draw);
+    sw_ctx.base_draw.clip_area = &clip;
+    sw_ctx.base_draw.buf_area = &buf_area;
+    sw_ctx.base_draw.buf = s_cacheBuf;
+
+    lv_disp_t *refr_ori = _lv_refr_get_disp_refreshing();
+    _lv_refr_set_disp_refreshing(&fake);
+    cache_bg_fill(&sw_ctx.base_draw, &clip);
+    cache_flow_draw(&sw_ctx.base_draw, &clip);
+    cache_chrome_draw(&sw_ctx.base_draw, &clip);
+    _lv_refr_set_disp_refreshing(refr_ori);
+    lv_draw_sw_deinit_ctx(&drv, &sw_ctx.base_draw);
+}
+
+// Whole-cache re-render: init, theme / airports / trail-length / map change, and a scope
+// geometry change in update() -- the events that used to repaint the grid layer or rebuild
+// the flow canvas.
+static void cache_full_rerender(void) {
+    if (!s_cacheBuf || !s_bgImg) return;
+    const lv_area_t all = { 0, 0, SCREEN_W - 1, SCREEN_H - 1 };
+    cache_render_rect(&all);
+    lv_obj_invalidate(s_bgImg);
+}
+
+static inline void area_grow(lv_area_t &d, const lv_area_t &a) {
+    d.x1 = LV_MIN(d.x1, a.x1); d.y1 = LV_MIN(d.y1, a.y1);
+    d.x2 = LV_MAX(d.x2, a.x2); d.y2 = LV_MAX(d.y2, a.y2);
+}
+
+// Re-render a set of dirty rects of the cache and show them. Rects this close merge first
+// (fewer passes over the coastline); past a dozen, or with very many, their union is taken.
+static void cache_render_rects(lv_area_t *r, int n) {
+    if (!s_cacheBuf || !s_bgImg || n <= 0) return;
+    const int PAD = 24, MAXN = 12;
+    if (n > 96) {                                     // a mass prune: one box, no O(n^2) merge
+        for (int i = 1; i < n; ++i) area_grow(r[0], r[i]);
+        n = 1;
+    }
+    for (bool merged = true; merged && n > 1;) {
+        merged = false;
+        for (int i = 0; i < n && !merged; ++i)
+            for (int j = i + 1; j < n; ++j) {
+                if (r[i].x1 - PAD > r[j].x2 || r[j].x1 - PAD > r[i].x2 ||
+                    r[i].y1 - PAD > r[j].y2 || r[j].y1 - PAD > r[i].y2) continue;
+                area_grow(r[i], r[j]);
+                r[j] = r[--n];
+                merged = true;
+                break;
+            }
+    }
+    if (n > MAXN) {
+        for (int i = 1; i < n; ++i) area_grow(r[0], r[i]);
+        n = 1;
+    }
+    for (int i = 0; i < n; ++i) {
+        cache_render_rect(&r[i]);
+        lv_obj_invalidate_area(s_bgImg, &r[i]);
+    }
+}
+
+// A flow segment's dirty rect: its line, padded for the 2 px anti-aliased stroke.
+static inline void flow_seg_rect(const FlowSeg &sg, lv_area_t &r) {
+    r.x1 = LV_MIN(sg.a.x, sg.b.x) - 2; r.y1 = LV_MIN(sg.a.y, sg.b.y) - 2;
+    r.x2 = LV_MAX(sg.a.x, sg.b.x) + 2; r.y2 = LV_MAX(sg.a.y, sg.b.y) + 2;
 }
 
 // =============================== sweep =======================================
@@ -1265,7 +1395,7 @@ void setTheme(int t) {
     if (s_pulse)     lv_obj_set_style_border_color(s_pulse, s_cInk, 0);
     if (s_rangeLbl)  lv_obj_set_style_text_color(s_rangeLbl, s_cRing, 0);
 
-    flow_redraw_all();
+    cache_full_rerender();                             // flow colour + chrome follow the theme
     if (s_parent) lv_obj_invalidate(s_parent);
     if (s_themeCb) s_themeCb(s_theme);
 }
@@ -1317,7 +1447,7 @@ bool sweepEnabled() { return s_sweepEnabled; }
 
 void setAirportsEnabled(bool on) {
     s_airportsEnabled = on;
-    if (s_gridLayer) lv_obj_invalidate(s_gridLayer);   // repaint the chrome with/without markers
+    cache_full_rerender();                             // repaint the chrome with/without markers
 }
 bool airportsEnabled() { return s_airportsEnabled; }
 
@@ -1351,10 +1481,7 @@ void setTrailLength(int level) {
     }
     if (s_flowMax == 0) { s_flow.clear(); s_trails.clear(); }
     else while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
-    // With trails off the canvas is fully transparent but LVGL still reads and blends
-    // every pixel of it inside each redrawn region. Hiding it removes that cost entirely.
-    show(s_flowCanvas, s_flowMax > 0);
-    flow_redraw_all();                              // repaint the flow canvas at the new length
+    cache_full_rerender();                          // repaint the flow tracks at the new length
     if (s_acLayer) lv_obj_invalidate(s_acLayer);
 }
 
@@ -1377,35 +1504,33 @@ void init(void *lv_parent) {
     s_trails.clear();
     s_flow.clear();
     s_selHex.clear();
-    s_flowRedrawCtr = 0;
 
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
-    if (!s_flowBuf) {
-        const size_t sz = LV_CANVAS_BUF_SIZE_TRUE_COLOR_ALPHA(SCREEN_W, SCREEN_H);
+    if (!s_cacheBuf) {
+        const size_t sz = (size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t);
 #if defined(ESP_PLATFORM)
-        s_flowBuf = (lv_color_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
+        s_cacheBuf = (lv_color_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
 #else
-        s_flowBuf = (lv_color_t *)malloc(sz);
+        s_cacheBuf = (lv_color_t *)malloc(sz);
 #endif
+        if (s_cacheBuf) memset(s_cacheBuf, 0, sz);
     }
-    s_flowCanvas = lv_canvas_create(parent);
-    lv_obj_clear_flag(s_flowCanvas, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    if (s_flowBuf) {
-        lv_canvas_set_buffer(s_flowCanvas, s_flowBuf, SCREEN_W, SCREEN_H, LV_IMG_CF_TRUE_COLOR_ALPHA);
-        lv_canvas_fill_bg(s_flowCanvas, lv_color_black(), LV_OPA_TRANSP);
+    if (s_cacheBuf) {
+        memset(&s_cacheDsc, 0, sizeof(s_cacheDsc));
+        s_cacheDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+        s_cacheDsc.header.w  = SCREEN_W;
+        s_cacheDsc.header.h  = SCREEN_H;
+        s_cacheDsc.data_size = (uint32_t)((size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t));
+        s_cacheDsc.data      = (const uint8_t *)s_cacheBuf;
     }
-    lv_obj_center(s_flowCanvas);
+    // The scope cache: bottom of the tile, under the sweep, the aircraft and the labels.
+    s_bgImg = lv_img_create(parent);
+    lv_obj_clear_flag(s_bgImg, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    if (s_cacheBuf) lv_img_set_src(s_bgImg, &s_cacheDsc);
+    lv_obj_center(s_bgImg);
+    lv_obj_move_background(s_bgImg);
 
-    // Basemap sits at the very bottom: created before the other layers so the flow
-    // canvas, chrome, sweep and glyphs all paint over it.
-    s_mapCanvas = lv_canvas_create(parent);
-    lv_obj_clear_flag(s_mapCanvas, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_center(s_mapCanvas);
-    lv_obj_add_flag(s_mapCanvas, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_background(s_mapCanvas);
-
-    s_gridLayer = make_layer(parent, grid_draw_cb);
     s_sweep     = make_layer(parent, sweep_draw_cb);
     s_acLayer   = make_layer(parent, ac_draw_cb);
 
@@ -1457,25 +1582,38 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
     // moved or range zoomed) — never per frame. Then repaint the static chrome layer.
     static double s_coLat = 1e9, s_coLon = 1e9; static float s_coRange = -1.0f;
     s_curRangeKm = (float)s.rangeKm;
+    bool cacheFull = false;                         // re-render the whole scope cache this poll
+    // Flow segments this poll adds or prunes dirty exactly their rects in the cache.
+    static std::vector<lv_area_t> flowDirty;
+    flowDirty.clear();
+    auto addFlowRect = [&](const FlowSeg &sg) { lv_area_t r; flow_seg_rect(sg, r); flowDirty.push_back(r); };
     if (s.homeLat != s_coLat || s.homeLon != s_coLon || s.rangeKm != s_coRange) {
         const bool firstFix = (s_coRange < 0.0f);
         s_coLat = s.homeLat; s_coLon = s.homeLon; s_coRange = s.rangeKm;
         coastline_project(s.homeLat, s.homeLon, s.rangeKm, s_cx, s_cy, R);
         airports_project(s.homeLat, s.homeLon, s.rangeKm, s_cx, s_cy, R);
     runways_project(s.homeLat, s.homeLon, s.rangeKm, s_cx, s_cy, R);
-        if (s_gridLayer) lv_obj_invalidate(s_gridLayer);
         if (!firstFix) {
             // Scope scale/center changed: old trails were plotted at the previous
             // projection and would be wrong now — drop them and clear the flow layer.
             s_trails.clear();
             s_flow.clear();
-            flow_redraw_all();
         }
+        cacheFull = true;                           // the chrome moved: re-render the whole cache
+    }
+    // The ring labels are in the settings page's unit, and that can change on its own.
+    static const char *s_ringUnit = nullptr;
+    if (s_ringUnit == nullptr || strcmp(s_ringUnit, units_dist_label_caps()) != 0) {
+        s_ringUnit = units_dist_label_caps();
+        cacheFull = true;
     }
 
     // Basemap: show it only while the committed image matches the live scope. After a
     // zoom the old image is geometrically wrong, so it hides until the rebuild lands.
-    if (s_mapCanvas) {
+    // Basemap: drawn into the cache only while the committed image matches the live scope.
+    // After a zoom the old image is geometrically wrong, so it drops out until the rebuild
+    // lands. The cache re-renders only when that changes, not on every poll.
+    {
         const uint16_t *px = nullptr;
         double mlat = 0, mlon = 0;
         float mrange = 0;
@@ -1485,21 +1623,11 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
         const bool matches = have && fabs(mlat - s.homeLat) < 0.02 &&
                              fabs(mlon - s.homeLon) < 0.02 &&
                              fabsf(mrange - s.rangeKm) < 0.5f;
-        if (matches) {
-            lv_opa_t lvOpa = (lv_opa_t)((s_mapOpacity * 255) / 100);
-            lv_obj_set_style_img_opa(s_mapCanvas, lvOpa, LV_PART_MAIN);
-            if (ver != shownVer) {
-                lv_canvas_set_buffer(s_mapCanvas, (void *)px, MAP_BG_SIZE, MAP_BG_SIZE,
-                                     LV_IMG_CF_TRUE_COLOR);
-                lv_obj_set_size(s_mapCanvas, MAP_BG_SIZE, MAP_BG_SIZE);
-                lv_obj_center(s_mapCanvas);
-                lv_obj_move_background(s_mapCanvas);
-                shownVer = ver;
-            }
-            lv_obj_clear_flag(s_mapCanvas, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_invalidate(s_mapCanvas);
-        } else {
-            lv_obj_add_flag(s_mapCanvas, LV_OBJ_FLAG_HIDDEN);
+        const uint16_t *want = matches ? px : nullptr;
+        if (want != s_mapPx || (want && ver != shownVer)) {
+            s_mapPx = want;
+            shownVer = ver;
+            cacheFull = true;
         }
     }
 
@@ -1615,8 +1743,8 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
                 if (s_flowMax > 0 && !hist.empty()) {
                     FlowSeg seg = { hist.back(), target, s_flowGen };
                     s_flow.push_back(seg);
-                    while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
-                    flow_draw_seg(seg);
+                    while ((int)s_flow.size() > s_flowMax) { addFlowRect(s_flow.front()); s_flow.pop_front(); }
+                    addFlowRect(seg);
                 }
                 if (s_trailMax > 0) {
                     hist.push_back(target);
@@ -1638,14 +1766,12 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
 
     // Fade the flow layer by AGE, not just count: drop segments older than s_flowGenMax
     // polls so old tracks self-clear even in busy airspace (a 5 nm view doesn't stay caked
-    // in green). If any were dropped, repaint the flow canvas so they actually disappear.
+    // in green). Each dropped segment dirties exactly its rect in the cache.
     if (s_flowGenMax > 0 && !s_flow.empty()) {
-        bool pruned = false;
         while (!s_flow.empty() && (uint16_t)(s_flowGen - s_flow.front().gen) > (uint16_t)s_flowGenMax) {
+            addFlowRect(s_flow.front());
             s_flow.pop_front();
-            pruned = true;
         }
-        if (pruned) flow_redraw_all();
     }
 
     // nearest first (the blips + the list); cap to keep work bounded (web-configurable)
@@ -1665,11 +1791,6 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
         for (size_t i = keep; i < out.size(); ++i)
             if (out[i].emergency && out[i].inRange) std::swap(out[keep++], out[i]);
         out.resize(keep);
-    }
-
-    if (++s_flowRedrawCtr >= FLOW_REDRAW_EVERY) {
-        s_flowRedrawCtr = 0;
-        flow_redraw_all();
     }
 
     if (s_rangeLbl) {                                 // keep the range label in sync with settings
@@ -1707,6 +1828,11 @@ void update(const std::vector<Aircraft> &aircraft, const RadarSettings &s) {
     }
     s_acs = std::move(out);
     if (s_acLayer) lv_obj_invalidate(s_acLayer);
+
+    // Bring the scope cache up to date: all of it after a geometry / map / unit change,
+    // otherwise only where flow segments were added or pruned.
+    if (cacheFull) cache_full_rerender();
+    else if (!flowDirty.empty()) cache_render_rects(flowDirty.data(), (int)flowDirty.size());
 }
 
 // Walk the aircraft the scope actually draws, with the same rules as ac_draw_cb: in range
@@ -1841,12 +1967,9 @@ void sweepTuning(float *trailDeg, int *trailSteps, float *maxStepPx) {
 void setMapOpacity(int percent) {
     if (percent < 0)   percent = 0;
     if (percent > 100) percent = 100;
+    if (percent == s_mapOpacity) return;
     s_mapOpacity = percent;
-    if (s_mapCanvas) {
-        lv_opa_t lvOpa = (lv_opa_t)((percent * 255) / 100);
-        lv_obj_set_style_img_opa(s_mapCanvas, lvOpa, LV_PART_MAIN);
-        lv_obj_invalidate(s_mapCanvas);
-    }
+    if (s_mapPx) cache_full_rerender();             // the basemap is blended into the cache
 }
 
 void tickSweep() { /* sweep self-animates via lv_timer */ }

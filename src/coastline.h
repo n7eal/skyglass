@@ -12,7 +12,10 @@
 void coastline_project(double homeLat, double homeLon, double rangeKm,
                        float cx, float cy, float rOuterPx);
 
-void coastline_draw(lv_draw_ctx_t *ctx, lv_color_t color, lv_opa_t opa, lv_coord_t width);
+// `clip` (optional, screen coords): skip segments whose line cannot touch it, so the scope
+// cache re-renders small rects without walking the whole coastline.
+void coastline_draw(lv_draw_ctx_t *ctx, lv_color_t color, lv_opa_t opa, lv_coord_t width,
+                    const lv_area_t *clip = nullptr);
 
 // Second projection, for the continental fire map: a plain lat/lon box rather than a
 // scope centred on the user. Same embedded data, so the map costs no flash and no
